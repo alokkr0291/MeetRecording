@@ -38,6 +38,7 @@ class CoordinatorBridge(QObject):
     state_changed = Signal(object)  # RecordingState
     stats_updated = Signal(object)  # StatsInfo
     warning_raised = Signal(object)  # WarningInfo
+    part_saved = Signal(object)  # SessionMetadata
     operation_succeeded = Signal(object)  # SessionMetadata | None
     operation_failed = Signal(str, str)  # code, message
     permissions_checked = Signal(object, object)  # PermissionStatus | None, Exception | None
@@ -56,6 +57,7 @@ class CoordinatorBridge(QObject):
             on_state_changed=self._emit_state_changed,
             on_stats=self._emit_stats,
             on_warning=self._emit_warning,
+            on_part_saved=self._emit_part_saved,
         )
 
     def attach(self, coordinator: RecordingCoordinator) -> None:
@@ -130,3 +132,6 @@ class CoordinatorBridge(QObject):
 
     def _emit_warning(self, warning: WarningInfo) -> None:
         self.warning_raised.emit(warning)
+
+    def _emit_part_saved(self, metadata: SessionMetadata) -> None:
+        self.part_saved.emit(metadata)

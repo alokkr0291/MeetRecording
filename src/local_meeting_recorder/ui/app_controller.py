@@ -115,6 +115,7 @@ class AppController(QObject):
         tray.quit_requested.connect(self._on_quit_requested)
 
         bridge.state_changed.connect(self._on_state_changed)
+        bridge.part_saved.connect(self._on_part_saved)
         bridge.operation_failed.connect(self._on_operation_failed)
         bridge.warning_raised.connect(self._on_warning_raised)
         bridge.permissions_checked.connect(self._on_permissions_checked)
@@ -309,13 +310,15 @@ class AppController(QObject):
         self._apply_state(state)
         if state is RecordingState.SAVED:
             self._refresh_recent_sessions()
-            self._maybe_start_transcription()
+            self._maybe_start_transcription(self._coordinator.current_session)
 
-    def _maybe_start_transcription(self) -> None:
-        if self._transcription_manager is None:
-            return
-        session = self._coordinator.current_session
-        if session is None:
+    def _on_part_saved(self, metadata: object) -> None:
+        assert isinstance(metadata, SessionMetadata)
+        self._refresh_recent_sessions()
+        self._maybe_start_transcription(metadata)
+
+    def _maybe_start_transcription(self, session: SessionMetadata | None) -> None:
+        if self._transcription_manager is None or session is None:
             return
         self._transcription_manager.transcribe_async(session)
 
@@ -434,10 +437,10 @@ class AppController(QObject):
             self._duration_timer.stop()
 
     def _update_duration(self) -> None:
-        session = self._coordinator.current_session
-        if session is None or session.started_at is None:
+        started_at = self._coordinator.recording_started_at
+        if started_at is None:
             return
-        elapsed = (utc_now() - session.started_at).total_seconds()
+        elapsed = (utc_now() - started_at).total_seconds()
         self._tray.set_duration(elapsed)
 
     def _on_operation_failed(self, code: str, message: str) -> None:

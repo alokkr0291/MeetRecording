@@ -23,5 +23,11 @@ def new_session_id(now: datetime | None = None) -> SessionId:
     return SessionId(f"lmr_{stamp}_{secrets.token_hex(2)}")
 
 
+def recording_file_name(session_id: SessionId) -> str:
+    """Return the video's name, day first, such as ``lmr_15_10_26_14_30.mov``."""
+    started = datetime.strptime(session_id.split("_")[1], "%Y%m%dT%H%M%S")
+    return started.strftime("lmr_%d_%m_%y_%H_%M.mov")
+
+
 def is_valid_session_id(value: str) -> bool:
     return bool(_PATTERN.match(value))

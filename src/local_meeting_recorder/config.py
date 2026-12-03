@@ -49,6 +49,14 @@ class Settings(BaseSettings):
     helper_start_timeout_s: float = Field(default=20.0, gt=0)
     helper_stop_timeout_s: float = Field(default=30.0, gt=0)
     stats_interval_s: float = Field(default=5.0, gt=0)
+    max_recording_minutes: float = Field(
+        default=35.0,
+        ge=0,
+        description="Save and continue in a new recording after this long; 0 = never split.",
+    )
+    split_overlap_s: float = Field(
+        default=1.0, ge=0, le=10, description="How long both recordings run at a split."
+    )
 
     # Logging -------------------------------------------------------------------------
     log_level: LogLevel = "INFO"
