@@ -702,6 +702,26 @@ re-measured beyond the hardware-test run already logged).
 | Not bundled: ffmpeg/ffprobe | By design | Same policy as macOS — must be on PATH. |
 | Installer (NSIS/MSI), code signing, `tests/packaging/` for Windows | TODO | No signing identity exists; SmartScreen will warn on downloaded copies. Single-instance guard is still a no-op on win32 (named mutex remains Phase 7 TODO), so a second launch opens a second tray icon instead of refusing. `WindowsCredentialManagerStore` also still TODO — cloud API keys can't be saved on Windows yet (UI says so; local Whisper unaffected). |
 
+## Phase 8D — Windows Capture Fixes (2026-12-03)
+
+Fixed in `Recorder.cs`: undisposed Media Foundation buffers (60-75 GB memory use), cropped
+video, uncapped frame rate, and idle standby during recordings. Results are in `TESTING.md`.
+
+Also fixed: microphones that are not 48 kHz stereo (wrong speed, missing audio).
+
+Open: the hardware audio test fails on this PC because its microphones filter out the steady
+test tone; speech records correctly on the built-in microphone. Speech on the Jabra SPEAK 410
+is not yet confirmed. Helper memory grows by roughly 80 MB per hour of recording (measured over
+12 minutes; cause unknown).
+
+Also reduced idle memory and build size; see `CHANGELOG.md`.
+
+## Automatic recording split (2026-12-03)
+
+DONE on Windows: recordings continue in a new session every 35 minutes
+(`RecordingCoordinator._split_recording`). Each part gets its own transcript and summary; parts
+are not merged. Not yet tried with the microphone, on macOS, or from the packaged app.
+
 ## Known limitations and blockers
 
 - Hardware acceptance test cannot complete inside this agent session because the

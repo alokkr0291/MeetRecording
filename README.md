@@ -133,7 +133,7 @@ PySide6 menu-bar UI
     └── RecordingCoordinator (state machine)
             └── MacOSCaptureBackend (Python adapter)
                     └── lmr-capture-helper (Swift, ScreenCaptureKit + AVAssetWriter)
-                            └── recording.mov  (1 video + 2 audio tracks)
+                            └── lmr_DD_MM_YY_HH_MM.mov  (1 video + 2 audio tracks)
 ```
 
 ## Permissions Required

@@ -191,7 +191,7 @@ Key files:
   "started_at": "2025-10-15T14:30:22.000Z",
   "finalized_at": "2025-10-15T14:34:02.000Z",
   "display_id": 1,
-  "recording_file": "recording.mov",
+  "recording_file": "lmr_15_10_26_14_30.mov",
   "post_processing": {
     "transcript_file": "transcript.json",
     "transcript_status": "done",

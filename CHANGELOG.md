@@ -5,6 +5,12 @@ All notable changes to LocalMeetingRecorder. Format follows Keep a Changelog; ve
 ## [Unreleased]
 
 ### Added
+- New recordings are named by date and time, `lmr_DD_MM_YY_HH_MM.mov`, instead of
+  `recording.mov`. Existing recordings keep their names.
+- Recordings longer than 35 minutes are saved and continued in a new recording
+  automatically (`LMR_MAX_RECORDING_MINUTES`, `0` = never split). Both parts
+  run for `LMR_SPLIT_OVERLAP_S` (1 s) at each split, the tray keeps showing one uninterrupted recording, and
+  each part is transcribed as soon as it is saved.
 - Windows packaging (Phase 8C): `packaging/windows/LocalMeetingRecorder.spec` +
   `scripts/build_windows.ps1` build a relocatable
   `packaging/windows/dist/LocalMeetingRecorder/` folder — PyInstaller onedir app with
@@ -261,6 +267,29 @@ All notable changes to LocalMeetingRecorder. Format follows Keep a Changelog; ve
   "recommended: base, tiny available for lower-end hardware" requirement.
 
 ### Fixed
+- The app uses about 43 MB instead of 803 MB while idle (Windows): faster-whisper is imported
+  on the first transcription instead of at startup, and the transcription and diarization
+  models are released when no job is running.
+- The Windows build is 336 MB instead of 487 MB: the capture helper no longer depends on
+  WinForms, and unused Qt libraries and onnxruntime are left out.
+- `native/windows/.../Recorder.cs`: microphones that are not 48 kHz stereo were recorded at
+  the wrong speed or with most audio missing. Windows now converts every device to the
+  encoder's format, and microphone buffers are joined without timestamp jitter.
+- `native/windows/.../Recorder.cs`: Windows recordings now contain the whole screen scaled
+  to `max_dimension` (larger screens were cropped to the top-left corner), respect the
+  requested `fps` (frames were written at the display's update rate), and keep the PC and
+  display awake until the recording ends. The last frame is repeated while the screen is
+  static, so audio no longer stalls waiting for video. Covered by a new hardware test.
+- `native/windows/.../Recorder.cs`: the Windows capture helper leaked every uncompressed
+  video frame (~9 MB each) and audio buffer, reaching 60-75 GB and exhausting system
+  memory. Media Foundation buffers are now disposed after being handed to the sink writer.
+- Two test-side defects found running the suite on Windows: `test_wav_chunk_windows_splits_by_byte_budget`
+  passed nested tuples to `pytest.approx()`, which pytest 9 rejects with a `TypeError`
+  (now compares the flattened start/end values, same expected numbers); and
+  `test_app_controller.py`'s crash and duration tests waited only for `coordinator.state`,
+  which flips on the worker thread before the queued `state_changed` reaches the tray — a
+  stale `RECORDING` could then overwrite the crash's error text, or `set_duration()` ran
+  while the tray still showed "Preparing…". Both now also wait for the tray's own state.
 - `native/windows/.../Recorder.cs`: the system-audio track now stays continuous from
   session start — WASAPI loopback delivers no packets while nothing is rendering
   (confirmed on real hardware 2026-11-16: the track started at the first played sound,
