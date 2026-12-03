@@ -273,7 +273,15 @@ def test_backend_crash_during_recording_updates_tray_to_error(
 ) -> None:
     _controller, tray, coordinator, fake, _store = _build(data_dir)
     tray.start_requested.emit()
-    assert pump_until(lambda: coordinator.state is RecordingState.RECORDING)
+    # Wait for the tray too, not just the coordinator: the coordinator flips to RECORDING on
+    # the worker thread before the queued state_changed signal reaches the GUI thread, and a
+    # stale RECORDING delivered after the crash would overwrite the error text.
+    assert pump_until(
+        lambda: (
+            coordinator.state is RecordingState.RECORDING
+            and tray._current_state is RecordingState.RECORDING
+        )
+    )
 
     fake.simulate_crash(message="helper died")
     assert pump_until(lambda: tray._status_action.text() == "Error: helper died")
@@ -283,7 +291,13 @@ def test_backend_crash_during_recording_updates_tray_to_error(
 def test_duration_reflects_elapsed_time_since_start(qapp: QApplication, data_dir: Path) -> None:
     controller, tray, coordinator, _fake, _store = _build(data_dir)
     tray.start_requested.emit()
-    assert pump_until(lambda: coordinator.state is RecordingState.RECORDING)
+    # set_duration() is a no-op until the tray itself has received the RECORDING state.
+    assert pump_until(
+        lambda: (
+            coordinator.state is RecordingState.RECORDING
+            and tray._current_state is RecordingState.RECORDING
+        )
+    )
 
     controller._update_duration()
     assert tray._status_action.text().startswith("Recording — 0:0")

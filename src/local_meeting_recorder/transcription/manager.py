@@ -257,6 +257,8 @@ class TranscriptionManager:
         finally:
             with self._lock:
                 self._running.discard(session_id)
+                if not self._running:
+                    self._engine = None  # free the model's memory until the next job
 
     @staticmethod
     def _tracks_by_source(metadata: SessionMetadata) -> dict[AudioSource, AudioTrackInfo]:
@@ -451,6 +453,15 @@ class TranscriptionManager:
         return self._diarization_engine
 
     def _run_diarization(self, metadata: SessionMetadata) -> None:
+        try:
+            self._diarize(metadata)
+        finally:
+            with self._lock:
+                self._diarizing.discard(metadata.session_id)
+                if not self._diarizing:
+                    self._diarization_engine = None  # free the model's memory
+
+    def _diarize(self, metadata: SessionMetadata) -> None:
         session_id = metadata.session_id
         metadata.mark_diarization_running()
         self._write_quietly(metadata)
@@ -460,17 +471,12 @@ class TranscriptionManager:
             computation = self._compute_diarization(metadata)
         except Exception as exc:
             self._fail_diarization(metadata, exc, "diarization failed")
-            with self._lock:
-                self._diarizing.discard(session_id)
             return
 
         try:
             self._merge_and_persist_diarization(metadata, computation)
         except Exception as exc:
             self._fail_diarization(metadata, exc, "failed to persist a diarized transcript")
-        finally:
-            with self._lock:
-                self._diarizing.discard(session_id)
 
     def _compute_diarization(self, metadata: SessionMetadata) -> _DiarizationComputation:
         """The slow, non-mutating phase: read the transcript, pick the system track,

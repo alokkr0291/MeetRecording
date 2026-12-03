@@ -227,7 +227,10 @@ def test_openai_whisper1_still_requests_verbose_json(tmp_path: Path) -> None:
 def test_wav_chunk_windows_splits_by_byte_budget(tmp_path: Path) -> None:
     path = _real_wav(tmp_path, frames=40_000, rate=16_000)  # 2.5s of mono 16-bit silence
     windows = _wav_chunk_windows(path, max_bytes=32_000)  # 32000 B = 1.0s at this format
-    assert windows == pytest.approx([(0.0, 1.0), (1.0, 2.0), (2.0, 2.5)])
+    expected = [(0.0, 1.0), (1.0, 2.0), (2.0, 2.5)]
+    # pytest.approx() rejects nested sequences, so compare flattened (start, end) pairs.
+    assert len(windows) == len(expected)
+    assert [t for w in windows for t in w] == pytest.approx([t for w in expected for t in w])
 
 
 def test_wav_chunk_windows_returns_empty_for_unreadable_file(tmp_path: Path) -> None:

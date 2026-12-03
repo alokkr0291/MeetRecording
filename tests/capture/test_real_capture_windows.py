@@ -14,6 +14,8 @@ for them — not so it can be claimed as evidence of anything before that happen
 
 from __future__ import annotations
 
+import ctypes
+import itertools
 import math
 import os
 import struct
@@ -133,3 +135,203 @@ def test_real_capture_produces_valid_media_with_audible_tracks(tmp_path: Path) -
             "Microphone track is silent: check the default input device and that the "
             f"speaker and microphone are acoustically coupled (not headphones). {report}"
         )
+
+
+def _system_stays_awake() -> bool:
+    """True while some process asks Windows to keep both the system and display on."""
+    state = ctypes.c_ulong()
+    system_execution_state = 16
+    status = ctypes.windll.powrprof.CallNtPowerInformation(  # type: ignore[attr-defined,unused-ignore]
+        system_execution_state, None, 0, ctypes.byref(state), ctypes.sizeof(state)
+    )
+    assert status == 0, f"CallNtPowerInformation failed: {status:#x}"
+    return state.value & 0b11 == 0b11
+
+
+def test_video_covers_whole_screen_at_requested_rate(tmp_path: Path) -> None:
+    """Colored squares in the screen's corners must all appear in the recording, the frame
+    rate must respect ``fps``, and the PC must be kept awake while recording."""
+    if sys.platform != "win32":
+        pytest.skip("hardware capture test only runs on Windows")
+    helper_path = resolve_helper_binary()
+    if helper_path is None:
+        pytest.skip("lmr-capture-helper.exe is not built; run scripts/build_helper_windows.ps1")
+    tk = pytest.importorskip("tkinter")
+
+    size = 200
+    root = tk.Tk()
+    root.withdraw()
+    right, bottom = root.winfo_screenwidth() - size, root.winfo_screenheight() - size
+    # (left?, top?) -> color; sampled well inside each square, clear of the taskbar
+    corners = {
+        (0.02, 0.06): ((255, 0, 0), 0, 0),
+        (0.98, 0.06): ((0, 255, 0), right, 0),
+        (0.02, 0.94): ((0, 0, 255), 0, bottom),
+        (0.98, 0.94): ((255, 255, 0), right, bottom),
+    }
+    for color, x, y in corners.values():
+        window = tk.Toplevel(root, bg="#{:02x}{:02x}{:02x}".format(*color))
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        window.geometry(f"{size}x{size}+{x}+{y}")
+    mover = tk.Toplevel(root, bg="white")
+    mover.overrideredirect(True)
+    mover.attributes("-topmost", True)
+
+    def animate(seconds: float) -> None:
+        end = time.monotonic() + seconds
+        step = 0
+        while time.monotonic() < end:
+            step += 1
+            mover.geometry(f"80x80+{400 + step % 300}+300")
+            root.update()
+            time.sleep(0.004)
+
+    animate(0.5)
+    output = tmp_path / "recording.mp4"
+    backend = WindowsCaptureBackend(helper_path=helper_path)
+    try:
+        backend.start(
+            StartOptions(output_path=output, capture_microphone=False, fps=30), timeout=20
+        )
+        try:
+            animate(6.0)
+            kept_awake = _system_stays_awake()
+            time.sleep(4.0)  # no animation: the last frame must be repeated
+        finally:
+            stopped = backend.stop(timeout=30)
+    finally:
+        root.destroy()
+
+    assert stopped.finalized, f"recording did not finalize: {stopped.error}"
+    # Count frames the helper wrote: the sink writer evens out the rate in the file itself.
+    written_fps = stopped.video_frames / stopped.duration_s
+    assert written_fps <= 32, f"helper wrote {written_fps:.1f} fps, requested 30"
+    assert kept_awake, "the PC could go to sleep during a recording"
+
+    video = MediaInspector().probe(output).video_streams[0]
+    width, height = video.width, video.height
+    assert width and height
+    frame = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            "3",
+            "-i",
+            str(output),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    recorded = {}
+    for fx, fy in corners:
+        offset = (int(fy * height) * width + int(fx * width)) * 3
+        recorded[fx, fy] = tuple(frame[offset : offset + 3])
+    assert all(
+        abs(a - e) < 60
+        for corner, (expected, _, _) in corners.items()
+        for a, e in zip(recorded[corner], expected, strict=True)
+    ), f"corners are wrong (cropped, flipped or recolored): {recorded}"
+
+    pts = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    times = sorted(float(p.strip(",")) for p in pts)
+    moving = [p for p in times if 1.0 <= p < 5.0]
+    longest_gap = max(b - a for a, b in itertools.pairwise(times))
+    print(f"size={width}x{height} fps={len(moving) / 4.0:.1f} longest_gap_s={longest_gap:.2f}")
+    assert 20 <= len(moving) / 4.0 <= 32, f"frame rate {len(moving) / 4.0:.1f}, requested 30"
+    assert longest_gap < 1.5, f"video track has a {longest_gap:.2f}s hole"
+
+
+def _active_microphones() -> dict[str, str]:
+    """Endpoint id -> name of every connected microphone, from the Windows registry."""
+    winreg = pytest.importorskip("winreg")
+
+    base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+    name_value = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+    found = {}
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+        for i in range(winreg.QueryInfoKey(root)[0]):
+            guid = winreg.EnumKey(root, i)
+            with winreg.OpenKey(root, guid) as device:
+                if winreg.QueryValueEx(device, "DeviceState")[0] != 1:
+                    continue
+            with winreg.OpenKey(root, rf"{guid}\Properties") as props:
+                name = winreg.QueryValueEx(props, name_value)[0]
+            found[f"{{0.0.1.00000000}}.{guid}"] = name
+    return found
+
+
+def test_every_microphone_is_recorded_at_normal_speed(tmp_path: Path) -> None:
+    """Microphones deliver different rates and channel counts. Whatever the device, one
+    second of recording must hold one second of audio (silence is fine here)."""
+    if sys.platform != "win32":
+        pytest.skip("hardware capture test only runs on Windows")
+    helper_path = resolve_helper_binary()
+    if helper_path is None:
+        pytest.skip("lmr-capture-helper.exe is not built; run scripts/build_helper_windows.ps1")
+    microphones = _active_microphones()
+    if not microphones:
+        pytest.skip("no microphone connected")
+
+    ratios = {}
+    for number, (device_id, name) in enumerate(microphones.items()):
+        output = tmp_path / f"mic{number}.mp4"
+        backend = WindowsCaptureBackend(helper_path=helper_path)
+        backend.start(
+            StartOptions(
+                output_path=output, capture_microphone=True, microphone_device_id=device_id
+            ),
+            timeout=20,
+        )
+        try:
+            time.sleep(8.0)
+        finally:
+            stopped = backend.stop(timeout=30)
+        assert stopped.finalized, f"{name}: recording did not finalize: {stopped.error}"
+        packets = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:1",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+                str(output),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        audio_s = int(packets.strip().strip(",")) * 1024 / 48_000  # AAC: 1024 samples a packet
+        ratios[name] = round(audio_s / stopped.duration_s, 2)
+    print(f"audio seconds per recorded second: {ratios}")
+    assert all(0.9 <= ratio <= 1.1 for ratio in ratios.values()), ratios

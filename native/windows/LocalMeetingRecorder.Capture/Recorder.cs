@@ -41,6 +41,8 @@ internal sealed class Recorder
     private ID3D11DeviceContext? _context;
     private IDXGIOutputDuplication? _duplication;
     private ID3D11Texture2D? _stagingTexture;
+    private int _sourceWidth; // captured desktop size; the sink writer scales it to _width x _height
+    private int _sourceHeight;
     private int _width;
     private int _height;
 
@@ -81,6 +83,9 @@ internal sealed class Recorder
     private long _systemAudioNextPos100ns;
     private long _systemAudioSilenceBuffers;
     private System.Threading.Timer? _silencePumpTimer;
+
+    private const long MicResync100ns = 1_000_000; // 100 ms
+    private long _micNextPos100ns; // only touched by the microphone callback
 
     // Counters — field names chosen to match ../../macos/PROTOCOL.md's `stats`/`stopped`
     // JSON keys once converted via Counters() below, not Swift's own private field names.
@@ -203,15 +208,21 @@ internal sealed class Recorder
         _context = _device.ImmediateContext;
         _duplication = output1.DuplicateOutput(_device);
 
-        var longest = Math.Max(chosen.Width, chosen.Height);
+        // Use the duplicated surface's own size: Screen.Bounds (chosen.Width/Height) can be
+        // DPI-virtualized, and CopyResource needs an exact match.
+        var mode = _duplication.Description.ModeDescription;
+        var (desktopWidth, desktopHeight) = ((int)mode.Width, (int)mode.Height);
+        _sourceWidth = EvenDown(desktopWidth);
+        _sourceHeight = EvenDown(desktopHeight);
+        var longest = Math.Max(desktopWidth, desktopHeight);
         var scale = longest > _request.MaxDimension ? (double)_request.MaxDimension / longest : 1.0;
-        _width = EvenDown((int)(chosen.Width * scale));
-        _height = EvenDown((int)(chosen.Height * scale));
+        _width = EvenDown((int)(desktopWidth * scale));
+        _height = EvenDown((int)(desktopHeight * scale));
 
         _stagingTexture = _device.CreateTexture2D(new Texture2DDescription
         {
-            Width = (uint)chosen.Width,
-            Height = (uint)chosen.Height,
+            Width = (uint)desktopWidth,
+            Height = (uint)desktopHeight,
             MipLevels = 1,
             ArraySize = 1,
             Format = Format.B8G8R8A8_UNorm,
@@ -246,7 +257,9 @@ internal sealed class Recorder
         videoIn.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
         videoIn.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Argb32);
         videoIn.Set(MediaTypeAttributeKeys.InterlaceMode, (uint)VideoInterlaceMode.Progressive);
-        SetFrameSize(videoIn, _width, _height);
+        SetFrameSize(videoIn, _sourceWidth, _sourceHeight);
+        // Positive stride = top-down rows. RGB defaults to bottom-up, which flips scaled video.
+        videoIn.Set(MediaTypeAttributeKeys.DefaultStride, (uint)(_sourceWidth * 4));
         SetFrameRate(videoIn, _request.Fps, 1);
         _writer.SetInputMediaType(_videoStreamIndex, videoIn, null);
 
@@ -263,11 +276,7 @@ internal sealed class Recorder
     private static void SetFrameRate(IMFMediaType type, int numerator, int denominator) =>
         type.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)(uint)numerator << 32) | (uint)denominator);
 
-    /// <summary>16-bit PCM input, matching what NAudio's capture is converted to before
-    /// ``WriteSample`` (see PcmToS16 below) — Media Foundation's AAC encoder MFT is not
-    /// guaranteed to accept arbitrary WASAPI mix formats (commonly 32-bit float) directly,
-    /// so this helper always converts to 16-bit PCM itself rather than depending on the
-    /// encoder to do it. Unverified against a real encoder instance on real hardware.</summary>
+    /// <summary>Takes 16-bit PCM, the format SetUpAudio asks WASAPI to deliver.</summary>
     private int AddAacAudioStream(int channels, int sampleRate)
     {
         using var aacOut = MediaFactory.MFCreateMediaType();
@@ -295,7 +304,10 @@ internal sealed class Recorder
 
     private void SetUpAudio()
     {
-        _systemCapture = new WasapiLoopbackCapture();
+        // Devices differ (e.g. 16 kHz mono speakerphones, 4-channel laptop mic arrays).
+        // Setting WaveFormat makes Windows resample and remix to what the encoder expects.
+        var format = new WaveFormat(48000, 16, 2);
+        _systemCapture = new WasapiLoopbackCapture { WaveFormat = format };
         _systemCapture.DataAvailable += (_, e) => OnAudioData(e, isMic: false);
         _systemCapture.RecordingStopped += (_, e) =>
         {
@@ -308,7 +320,7 @@ internal sealed class Recorder
             var device = string.IsNullOrEmpty(_request.MicrophoneDeviceId)
                 ? enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.Role.Communications)
                 : enumerator.GetDevice(_request.MicrophoneDeviceId);
-            _micCapture = new WasapiCapture(device);
+            _micCapture = new WasapiCapture(device) { WaveFormat = format };
             _micCapture.DataAvailable += (_, e) => OnAudioData(e, isMic: true);
             _micCapture.RecordingStopped += (_, e) =>
             {
@@ -319,31 +331,80 @@ internal sealed class Recorder
 
     // -- video loop -------------------------------------------------------------------------
 
+    // While the screen is static, DXGI delivers no frames. Repeat the last one so the video
+    // track keeps advancing; otherwise the sink writer blocks audio waiting for video.
+    private const long RepeatFrameAfter100ns = 5_000_000;
+    private const int AcquireTimeoutMs = 250;
+
     private void VideoLoop()
     {
+        // Idle standby stops capture. The request belongs to this thread and ends with it.
+        if (SetThreadExecutionState(EsContinuous | EsSystemRequired | EsDisplayRequired) == 0)
+        {
+            Log("could not ask Windows to stay awake during the recording");
+        }
+        try
+        {
+            CaptureFrames();
+        }
+        finally
+        {
+            SetThreadExecutionState(EsContinuous);
+        }
+    }
+
+    private void CaptureFrames()
+    {
+        var frameInterval = 10_000_000L / Math.Max(1, _request.Fps);
+        long nextFrameDue = 0;
+        long lastWrite = 0;
+        var haveFrame = false;
         while (!_stopping)
         {
-            var result = _duplication!.AcquireNextFrame(500, out var frameInfo, out var desktopResource);
-            if (result == Vortice.DXGI.ResultCode.WaitTimeout)
+            // Wait before acquiring, not after: DXGI accumulates updates meanwhile, so the
+            // next acquire returns the latest desktop image and nothing is lost.
+            var wait = nextFrameDue - NowTicks100ns();
+            if (wait > 0) Thread.Sleep((int)(wait / 10_000) + 1);
+
+            var result = _duplication!.AcquireNextFrame(AcquireTimeoutMs, out var frameInfo, out var desktopResource);
+            var fresh = false;
+            if (result != Vortice.DXGI.ResultCode.WaitTimeout)
             {
-                continue;
+                if (result.Failure)
+                {
+                    if (!_stopping) ReportRuntimeFailure($"AcquireNextFrame failed: {result}");
+                    return;
+                }
+                try
+                {
+                    if (frameInfo.LastPresentTime == 0)
+                    {
+                        // No new image since the last acquire (cursor-only or metadata-only update).
+                        lock (_lock) _videoSkippedIncomplete++;
+                    }
+                    else
+                    {
+                        using var texture = desktopResource!.QueryInterface<ID3D11Texture2D>();
+                        _context!.CopyResource(_stagingTexture!, texture);
+                        fresh = haveFrame = true;
+                    }
+                }
+                catch (Exception e)
+                {
+                    CountDroppedFrame(e);
+                }
+                finally
+                {
+                    desktopResource?.Dispose();
+                    _duplication!.ReleaseFrame();
+                }
             }
-            if (result.Failure)
-            {
-                if (!_stopping) ReportRuntimeFailure($"AcquireNextFrame failed: {result}");
-                return;
-            }
+
+            var now = NowTicks100ns();
+            if (!haveFrame || (!fresh && now - lastWrite < RepeatFrameAfter100ns)) continue;
             try
             {
-                if (frameInfo.LastPresentTime == 0)
-                {
-                    // No new frame since the last acquire (cursor-only or metadata-only update).
-                    lock (_lock) _videoSkippedIncomplete++;
-                    continue;
-                }
-                using var texture = desktopResource!.QueryInterface<ID3D11Texture2D>();
-                _context!.CopyResource(_stagingTexture!, texture);
-                var mapped = _context.Map(_stagingTexture!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+                var mapped = _context!.Map(_stagingTexture!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
                 try
                 {
                     WriteVideoSample(mapped);
@@ -355,24 +416,36 @@ internal sealed class Recorder
             }
             catch (Exception e)
             {
-                lock (_lock) _videoDroppedNotReady++;
-                Log($"video frame handling error: {e.Message}");
+                CountDroppedFrame(e);
             }
-            finally
-            {
-                desktopResource?.Dispose();
-                _duplication!.ReleaseFrame();
-            }
+            lastWrite = now;
+            // Keep to a steady schedule, but never burst to catch up after a pause.
+            nextFrameDue = Math.Max(nextFrameDue + frameInterval, now);
         }
     }
+
+    private void CountDroppedFrame(Exception e)
+    {
+        lock (_lock) _videoDroppedNotReady++;
+        Log($"video frame handling error: {e.Message}");
+    }
+
+    private const uint EsContinuous = 0x80000000;
+    private const uint EsSystemRequired = 0x00000001;
+    private const uint EsDisplayRequired = 0x00000002;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint flags);
 
     private void WriteVideoSample(MappedSubresource mapped)
     {
         var ticks100ns = NowTicks100ns();
         if (!EnsureSession(ticks100ns)) return;
 
-        var rowBytes = _width * 4;
-        var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(rowBytes * _height, 16);
+        var rowBytes = _sourceWidth * 4;
+        // Dispose our reference to every media buffer: AddBuffer takes its own, and the sink
+        // writer frees the memory when done. Without this each frame leaked ~9 MB.
+        using var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(rowBytes * _sourceHeight, 16);
         buffer.Lock(out var dest, out _, out _);
         try
         {
@@ -380,7 +453,7 @@ internal sealed class Recorder
             {
                 var src = (byte*)mapped.DataPointer;
                 var dst = (byte*)dest;
-                for (var row = 0; row < _height; row++)
+                for (var row = 0; row < _sourceHeight; row++)
                 {
                     Buffer.MemoryCopy(src + row * mapped.RowPitch, dst + row * rowBytes, rowBytes, rowBytes);
                 }
@@ -388,7 +461,7 @@ internal sealed class Recorder
         }
         finally
         {
-            buffer.CurrentLength = rowBytes * _height;
+            buffer.CurrentLength = rowBytes * _sourceHeight;
             buffer.Unlock();
         }
 
@@ -417,31 +490,33 @@ internal sealed class Recorder
             lock (_lock) { if (isMic) _micAudioDroppedEarly++; else _systemAudioDroppedEarly++; }
             return;
         }
-        var sourceFormat = (isMic ? _micCapture!.WaveFormat : _systemCapture!.WaveFormat)!;
-        var pcm16 = PcmToS16(e.Buffer, e.BytesRecorded, sourceFormat);
-        if (pcm16.Length == 0) return;
 
-        var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(pcm16.Length, 16);
+        using var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(e.BytesRecorded, 16);
         buffer.Lock(out var dest, out _, out _);
         try
         {
-            System.Runtime.InteropServices.Marshal.Copy(pcm16, 0, dest, pcm16.Length);
+            System.Runtime.InteropServices.Marshal.Copy(e.Buffer, 0, dest, e.BytesRecorded);
         }
         finally
         {
-            buffer.CurrentLength = pcm16.Length;
+            buffer.CurrentLength = e.BytesRecorded;
             buffer.Unlock();
         }
 
         using var sample = MediaFactory.MFCreateSample();
         sample.AddBuffer(buffer);
-        var frames = pcm16.Length / (2 * 2); // 16-bit stereo
+        var frames = e.BytesRecorded / (2 * 2); // 16-bit stereo
         var duration100ns = (long)(10_000_000.0 * frames / 48000);
         sample.SampleDuration = duration100ns;
         if (isMic)
         {
-            sample.SampleTime = ticks100ns - _sessionStartTicks100ns;
+            // Buffers arrive with some jitter. Join them end to end, and only follow the clock
+            // again after a real gap or accumulated drift.
+            var relTime = ticks100ns - _sessionStartTicks100ns;
+            var stamp = Math.Abs(relTime - _micNextPos100ns) < MicResync100ns ? _micNextPos100ns : relTime;
+            sample.SampleTime = stamp;
             _writer!.WriteSample(_micAudioStreamIndex, sample);
+            _micNextPos100ns = stamp + duration100ns;
         }
         else
         {
@@ -516,7 +591,7 @@ internal sealed class Recorder
             if (frames <= 0) return;
             var byteCount = Math.Min(frames * 2 * 2, SilenceBytes.Length);
 
-            var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(byteCount, 16);
+            using var buffer = MediaFactory.MFCreateAlignedMemoryBuffer(byteCount, 16);
             buffer.Lock(out var dest, out _, out _);
             try
             {
@@ -544,39 +619,6 @@ internal sealed class Recorder
                 UpdateLastTicks(_sessionStartTicks100ns + _systemAudioNextPos100ns);
             }
         }
-    }
-
-    /// <summary>WASAPI shared-mode capture commonly delivers 32-bit IEEE float samples at
-    /// the audio engine's mix sample rate/channel count (often 48kHz stereo, but NOT
-    /// guaranteed) — converts to 16-bit PCM at that same rate/channel count for the AAC
-    /// encoder input type configured in AddAacAudioStream. Does NOT resample to a fixed
-    /// 48000Hz if the device's actual mix rate differs — see README.md's known-gaps list;
-    /// a human on real hardware should confirm the mix format assumption or this will
-    /// produce audio at the wrong configured sample rate.</summary>
-    private static byte[] PcmToS16(byte[] source, int bytesRecorded, WaveFormat format)
-    {
-        if (format.BitsPerSample == 16 && format.Encoding == WaveFormatEncoding.Pcm)
-        {
-            var exact = new byte[bytesRecorded];
-            Array.Copy(source, exact, bytesRecorded);
-            return exact;
-        }
-        if (format.BitsPerSample == 32 && format.Encoding == WaveFormatEncoding.IeeeFloat)
-        {
-            var sampleCount = bytesRecorded / 4;
-            var output = new byte[sampleCount * 2];
-            for (var i = 0; i < sampleCount; i++)
-            {
-                var f = BitConverter.ToSingle(source, i * 4);
-                var clamped = Math.Clamp(f, -1.0f, 1.0f);
-                var s16 = (short)(clamped * short.MaxValue);
-                output[i * 2] = (byte)(s16 & 0xFF);
-                output[i * 2 + 1] = (byte)((s16 >> 8) & 0xFF);
-            }
-            return output;
-        }
-        // Unsupported source format — drop rather than write garbage samples.
-        return [];
     }
 
     // -- session/time helpers -------------------------------------------------------------

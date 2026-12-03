@@ -15,16 +15,19 @@ transcription job uses, so it doesn't claim every core on an entry-level machine
 
 from __future__ import annotations
 
+import os
 import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-
-from faster_whisper import WhisperModel
+from typing import TYPE_CHECKING
 
 from local_meeting_recorder.domain.errors import TranscriptionEmptyAudioError, TranscriptionError
 from local_meeting_recorder.infrastructure.logging_setup import get_logger
 from local_meeting_recorder.transcription.models import TranscriptSegment
+
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel
 
 log = get_logger(__name__)
 
@@ -107,6 +110,11 @@ class TranscriptionEngine:
                 extra={"model_size": self.model_size, "device": self._device},
             )
             try:
+                # Imported here, not at startup: it reserves hundreds of MB, mostly numpy's
+                # OpenBLAS buffers (one per thread). Inference uses ctranslate2's own threads.
+                os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+                from faster_whisper import WhisperModel  # noqa: PLC0415
+
                 self._model = WhisperModel(
                     self.model_size,
                     device=self._device,

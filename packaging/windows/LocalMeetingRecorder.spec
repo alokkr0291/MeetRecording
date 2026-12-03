@@ -57,6 +57,25 @@ DIARIZATION_ONLY_EXCLUDES = [
     "joblib",
 ]
 
+# faster-whisper needs onnxruntime only for its VAD filter, which this app does not use.
+UNUSED_EXCLUDES = ["onnxruntime", "PySide6.QtNetwork"]
+
+# Qt files the hooks collect but a widgets-only tray app never loads. The plugins go too:
+# each one exists only for the library listed next to it.
+UNUSED_QT_FILES = (
+    "opengl32sw.dll",
+    "Qt6Quick",
+    "Qt6Qml",
+    "Qt6Pdf",
+    "Qt6VirtualKeyboard",
+    "Qt6Network",
+    "Qt6OpenGL",
+    "qpdf.dll",
+    "qtvirtualkeyboardplugin.dll",
+    "qnetworklistmanager.dll",
+    "plugins/tls/",
+)
+
 a = Analysis(
     [str(SRC / "local_meeting_recorder" / "main.py")],
     pathex=[str(SRC)],
@@ -66,10 +85,15 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=DIARIZATION_ONLY_EXCLUDES + DEV_TOOL_EXCLUDES,
+    excludes=DIARIZATION_ONLY_EXCLUDES + DEV_TOOL_EXCLUDES + UNUSED_EXCLUDES,
     noarchive=False,
     cipher=block_cipher,
 )
+a.binaries = [
+    entry
+    for entry in a.binaries
+    if not any(f"/{name}" in "/" + entry[0].replace("\\", "/") for name in UNUSED_QT_FILES)
+]
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(

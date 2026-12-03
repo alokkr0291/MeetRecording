@@ -207,6 +207,29 @@ def test_successful_job_writes_transcript_and_marks_done(tmp_path: Path) -> None
     assert persisted.status is SessionStatus.SAVED  # untouched
 
 
+def test_models_are_released_when_no_job_is_running(tmp_path: Path) -> None:
+    diarizer = _FakeDiarizationEngine(
+        result=DiarizationResult(
+            regions=[SpeakerRegion(start_s=0.0, end_s=1.0, speaker_label="A")],
+            speaker_count=1,
+            model_name="fake",
+        )
+    )
+    manager, _store = _build_manager(
+        tmp_path, extractor=_FakeExtractor(), engine=_FakeEngine(), diarization_engine=diarizer
+    )
+    metadata = _saved_metadata_with_both_tracks()
+
+    assert manager.transcribe_async(metadata) is True
+    assert _wait_until(lambda: not manager.is_running(metadata.session_id))
+    assert manager._engine is None
+
+    assert manager.diarize_async(metadata) is True
+    assert _wait_until(lambda: not manager.is_diarizing(metadata.session_id))
+    assert diarizer.calls
+    assert manager._diarization_engine is None
+
+
 def test_duplicate_job_for_same_session_is_rejected(tmp_path: Path) -> None:
     extractor = _FakeExtractor()
     engine = _FakeEngine()

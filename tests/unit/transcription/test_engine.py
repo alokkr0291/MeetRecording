@@ -5,6 +5,8 @@ pattern (``capture/fake.py`` for the Swift helper).
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from local_meeting_recorder.domain.errors import TranscriptionEmptyAudioError, TranscriptionError
-from local_meeting_recorder.transcription import engine as engine_module
 from local_meeting_recorder.transcription.engine import TranscriptionEngine
 
 
@@ -82,7 +83,7 @@ class _ConstructorSpy:
 
 def test_model_is_not_loaded_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     TranscriptionEngine(model_size="small")
     assert spy.calls == []
 
@@ -91,7 +92,7 @@ def test_model_loads_lazily_on_first_transcribe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -117,7 +118,7 @@ def test_defaults_are_cpu_and_int8_with_no_explicit_configuration(
     arguments at all must still load the model with ``device="cpu"``,
     ``compute_type="int8"``."""
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -143,7 +144,7 @@ def test_gpu_availability_does_not_change_the_default_device(
         pass  # faster-whisper's own CPU path (ctranslate2) doesn't need torch at all
 
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -158,7 +159,7 @@ def test_cpu_threads_defaults_to_zero_and_is_forwarded(
     """``0`` means "let ctranslate2 decide" (unchanged pre-Phase-6 behavior); an
     explicit value (e.g. from a "Low Resource" profile) must reach ``WhisperModel``."""
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -166,7 +167,7 @@ def test_cpu_threads_defaults_to_zero_and_is_forwarded(
     assert spy.calls[0]["cpu_threads"] == 0
 
     spy2 = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy2)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy2)
     TranscriptionEngine(cpu_threads=2).transcribe(wav)
     assert spy2.calls[0]["cpu_threads"] == 2
 
@@ -179,11 +180,22 @@ def test_missing_cuda_or_torch_does_not_break_construction(monkeypatch: pytest.M
     TranscriptionEngine()  # must not raise, must not need torch/cuda to exist
 
 
+def test_starting_the_app_does_not_load_the_transcription_stack() -> None:
+    code = (
+        "import sys, local_meeting_recorder.main;"
+        "print([m for m in ('faster_whisper', 'ctranslate2', 'numpy', 'av') if m in sys.modules])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "[]"
+
+
 def test_segments_preserve_order_and_are_stripped(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -202,7 +214,7 @@ def test_explicit_language_is_passed_through(
 ) -> None:
     fake_model = _FakeWhisperModel(model_size_or_path="small")
     spy = _ConstructorSpy(instance=fake_model)
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -214,7 +226,7 @@ def test_explicit_language_is_passed_through(
 def test_language_none_means_auto_detect(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     fake_model = _FakeWhisperModel(model_size_or_path="small")
     spy = _ConstructorSpy(instance=fake_model)
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -226,7 +238,7 @@ def test_on_segment_callback_fires_per_segment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -241,7 +253,7 @@ def test_empty_audio_raises_without_loading_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     spy = _ConstructorSpy()
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "empty.wav"
     _write_empty_wav(wav)
 
@@ -252,7 +264,7 @@ def test_empty_audio_raises_without_loading_model(
 
 def test_model_load_failure_is_wrapped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     spy = _ConstructorSpy(fail=RuntimeError("no internet, cannot download model"))
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 
@@ -268,7 +280,7 @@ def test_transcribe_failure_is_wrapped(monkeypatch: pytest.MonkeyPatch, tmp_path
             raise RuntimeError("decoder error")
 
     spy = _ConstructorSpy(instance=_BrokenModel(model_size_or_path="small"))
-    monkeypatch.setattr(engine_module, "WhisperModel", spy)
+    monkeypatch.setattr("faster_whisper.WhisperModel", spy)
     wav = tmp_path / "audio.wav"
     _write_wav(wav)
 

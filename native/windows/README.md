@@ -78,13 +78,8 @@ Source layout mirrors `main.swift`'s sections: `Protocol.cs` (JSON-lines I/O),
    real buffers fill any remaining hole and stamp monotonically past the filled
    silence). The `stats` event gains a Windows-only `system_audio_silence_buffers`
    diagnostic counter.
-1. **WASAPI mix-format assumption.** `Recorder.cs` configures the AAC encoder's input
-   media type as fixed 48kHz 16-bit stereo and converts whatever NAudio actually delivers
-   (commonly 32-bit float, at the audio engine's *actual* mix sample rate, which is not
-   guaranteed to be 48kHz) down to 16-bit samples — but does **not** resample if the real
-   device mix rate differs from 48kHz. If a real machine's default audio device runs at a
-   different rate, audio will play at the wrong speed/pitch. Needs a real-hardware check
-   and very possibly a proper resampler (e.g. `NAudio.Wave.MediaFoundationResampler`) added.
+1. ~~**WASAPI mix-format assumption.**~~ **Fixed (2026-12-03).** `Recorder.cs` asks WASAPI
+   for 48kHz 16-bit stereo, so Windows resamples and remixes whatever the device delivers.
 2. **Multi-monitor / mixed-DPI pixel dimensions.** `Displays.cs` reports
    `pixel_width`/`pixel_height` identical to the DPI-scaled `width`/`height` from
    `Screen.Bounds`. Unverified against a real multi-monitor setup with different

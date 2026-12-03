@@ -39,6 +39,8 @@ if (-not (Test-Path $VenvPython)) {
 
 $HelperDist = Join-Path $RepoRoot "packaging\windows\helper-dist"
 Write-Host "==> publishing self-contained capture helper -> $HelperDist"
+# Publishing never removes files that the helper no longer needs.
+if (Test-Path $HelperDist) { Remove-Item $HelperDist -Recurse -Force }
 dotnet publish "native\windows\LocalMeetingRecorder.Capture" `
     --configuration Release `
     --runtime win-x64 `
